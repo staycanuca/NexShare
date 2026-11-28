@@ -327,11 +327,13 @@ class Win {
     this.el.classList.add('hidden');
     this.minimized = true;
     if (WM.active === this) WM.active = null;
+    if (this.ctl.onMinimize) this.ctl.onMinimize(); // e.g. stop screen capture to save CPU
     Taskbar.render();
   }
   restore() {
     this.el.classList.remove('hidden');
     this.minimized = false;
+    if (this.ctl.onRestore) this.ctl.onRestore();
     this.focus();
   }
   toggleMax() {
@@ -438,10 +440,8 @@ function renderDesktop() {
     const app = it.app ? APPS[it.app] : null;
     const badge = it.badge ? it.badge() : 0;
     const btn = el('button', { class: 'desk-icon' }, appIco(app ? app.ico : it.ico), el('div', { class: 'lbl', text: app ? app.name : it.group }), badge ? el('span', { class: 'badge', text: badge }) : null);
-    // Touch devices (tablets, large phones in landscape) never fire dblclick on a single tap — open on click there.
-    const tapToOpen = innerWidth <= 760 || matchMedia('(pointer: coarse)').matches;
-    btn.addEventListener(tapToOpen ? 'click' : 'dblclick', () => app ? openApp(it.app) : groupPopover(btn, it));
-    if (!app) btn.addEventListener('click', () => groupPopover(btn, it));
+    // Single click/tap opens everywhere; openApp is idempotent (it just restores an existing window).
+    btn.addEventListener('click', () => app ? openApp(it.app) : groupPopover(btn, it));
     d.append(btn);
   }
 }
@@ -1043,7 +1043,7 @@ function ControlPanel(body) {
       Auth.pinRequired ? el('button', { class: 'btn', onclick: () => Auth.logout() }, icon('logout'), 'Sign out') : null);
   };
   render();
-  const t = setInterval(render, 5000);
+  const t = setInterval(() => { if (!document.hidden) render(); }, 5000);
   return { destroy() { clearInterval(t); } };
 }
 
@@ -1463,7 +1463,7 @@ function DownloadStation(body, win) {
     } catch { /* offline */ }
   }
   refresh();
-  const timer = setInterval(refresh, 1500);
+  const timer = setInterval(() => { if (!document.hidden) refresh(); }, 1500);
   return { destroy() { clearInterval(timer); }, handle(arg) { if (arg.add) create(arg.add); } };
 }
 
@@ -1848,7 +1848,7 @@ function ScreenMirror(body, win) {
   const shotBtn = el('button', { class: 'btn', onclick: () => grab() }, icon('refresh'), el('span', { class: 'hide-sm', text: 'Refresh shot' }));
   const saveBtn = el('button', { class: 'btn', onclick: () => save() }, icon('download'), el('span', { class: 'hide-sm', text: 'Save' }));
   const rateSel = el('select', { onchange: () => { st.interval = +rateSel.value; if (st.live) { stop(); start(); } }, style: { height: '30px', borderRadius: '7px', background: '#1b2330', color: '#d6dee8', border: '1px solid #2a3440' } },
-    ...[[700, 'Normal ~1.4 fps'], [400, 'Fast ~2.5 fps'], [1500, 'Eco'], [250, 'Smoothest (drains battery)']].map(([v, l]) => el('option', { value: v, text: l })));
+    ...[[700, 'Normal ~1.4 fps'], [400, 'Fast ~2.5 fps'], [1500, 'Eco'], [250, 'Smoothest (drains battery)']].map(([v, l]) => el('option', { value: v, text: l, selected: v === 1500 })));
   const tapChk = el('label', { style: { color: '#c4cfda', fontSize: '12px', display: 'flex', gap: '4px', alignItems: 'center' } },
     el('input', { type: 'checkbox', checked: true, onchange: e => st.control = e.target.checked }), 'Control (tap/swipe)');
   const bar = el('div', { class: 'scr-bar' }, liveBtn, shotBtn, rateSel, tapChk, el('span', { class: 'grow' }), fps, saveBtn);
@@ -1859,7 +1859,7 @@ function ScreenMirror(body, win) {
     el('button', { title: 'Volume −', onclick: () => sendKey(25) }, el('span', { text: '🔈' })));
   body.append(el('div', { class: 'scr' }, bar, stage, nav));
 
-  const st = { live: false, interval: 700, control: true, busy: false, lastShot: null, natW: 0, natH: 0, lastT: 0, timer: null };
+  const st = { live: false, interval: 1500, control: true, busy: false, lastShot: null, natW: 0, natH: 0, lastT: 0, timer: null }; // default Eco: screencap is CPU-heavy on the phone
 
   async function grab() {
     if (st.busy) return;
@@ -1939,7 +1939,11 @@ function ScreenMirror(body, win) {
     } catch (e) { stage.replaceChildren(el('div', { class: 'scr-msg', text: e.message })); }
   })();
 
-  return { destroy() { stop(); if (st.lastShot) URL.revokeObjectURL(st.lastShot); } };
+  return {
+    destroy() { stop(); if (st.lastShot) URL.revokeObjectURL(st.lastShot); },
+    onMinimize() { if (st.live) { st.resumeOnRestore = true; stop(); } }, // screencap every ~1.5s is the heaviest CPU cost
+    onRestore() { if (st.resumeOnRestore) { st.resumeOnRestore = false; start(); } },
+  };
 }
 
 // ---------------------------------------------------------------- Package Center
@@ -2194,7 +2198,7 @@ function RemoteAccess(body, win) {
     try { render(await api('tunnel/status')); } catch { /* offline */ }
   }
   refresh();
-  timer = setInterval(() => { if (!lastState || lastState.state === 'starting' || logOpen) refresh(); }, 2000);
+  timer = setInterval(() => { if (document.hidden) return; if (!lastState || lastState.state === 'starting' || logOpen) refresh(); }, 2000);
   return { destroy() { clearInterval(timer); } };
 }
 // ---------------------------------------------------------------- auth & boot
@@ -2283,7 +2287,16 @@ async function start() {
   started = true;
   initWidgets();
   poll();
-  setInterval(poll, 2000);
+  // Adaptive polling: 2s while the user is active, 5s when idle >60s, paused entirely when the tab is hidden.
+  let lastPoll = Date.now(), lastActive = Date.now();
+  const onAct = () => { lastActive = Date.now(); };
+  addEventListener('pointerdown', onAct, { passive: true });
+  addEventListener('keydown', onAct, { passive: true });
+  setInterval(() => {
+    if (document.hidden) return;
+    const idleMs = Date.now() - lastActive;
+    if (Date.now() - lastPoll >= (idleMs > 60000 ? 5000 : 2000)) { lastPoll = Date.now(); poll(); }
+  }, 2000);
   if (State.roots.length && !State.roots[0].readable) notify('The phone app does not have file access yet');
   if (innerWidth > 760) openApp('filestation');
 }

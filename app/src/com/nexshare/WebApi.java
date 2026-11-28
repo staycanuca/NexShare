@@ -64,6 +64,8 @@ public class WebApi implements HttpServer.Handler {
     };
     private final SecureRandom rnd = new SecureRandom();
     private long[] lastCpu;
+    private Intent batIntent; // sticky battery intent, re-read at most every 5s (registerReceiver is not free)
+    private long batAt;
 
     /** State-changing routes that must be POST (the web UI already uses POST for all of them). */
     private static final Set<String> POST_ONLY = new HashSet<>(Arrays.asList(
@@ -847,7 +849,12 @@ public class WebApi implements HttpServer.Handler {
         put(o, "diskTotal", st.getTotalBytes());
         put(o, "diskFree", st.getAvailableBytes());
 
-        Intent bat = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        long nowMs = System.currentTimeMillis();
+        if (batIntent == null || nowMs - batAt > 5000) {
+            batIntent = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            batAt = nowMs;
+        }
+        Intent bat = batIntent;
         if (bat != null) {
             int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, 100);

@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         public void run() {
             refresh();
-            handler.postDelayed(this, 1500);
+            handler.postDelayed(this, 3000); // 1.5s -> 3s: lanAddress() enumerates interfaces every tick
         }
     };
 
