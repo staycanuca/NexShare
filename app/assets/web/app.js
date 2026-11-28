@@ -438,7 +438,9 @@ function renderDesktop() {
     const app = it.app ? APPS[it.app] : null;
     const badge = it.badge ? it.badge() : 0;
     const btn = el('button', { class: 'desk-icon' }, appIco(app ? app.ico : it.ico), el('div', { class: 'lbl', text: app ? app.name : it.group }), badge ? el('span', { class: 'badge', text: badge }) : null);
-    btn.addEventListener(innerWidth <= 760 ? 'click' : 'dblclick', () => app ? openApp(it.app) : groupPopover(btn, it));
+    // Touch devices (tablets, large phones in landscape) never fire dblclick on a single tap — open on click there.
+    const tapToOpen = innerWidth <= 760 || matchMedia('(pointer: coarse)').matches;
+    btn.addEventListener(tapToOpen ? 'click' : 'dblclick', () => app ? openApp(it.app) : groupPopover(btn, it));
     if (!app) btn.addEventListener('click', () => groupPopover(btn, it));
     d.append(btn);
   }
@@ -1383,7 +1385,10 @@ function DownloadStation(body, win) {
         ? '▼ ' + fmtRate(t.speed) + (t.type === 'torrent' ? '\n▲ ' + fmtRate(t.upSpeed) : '') : '';
       const chk = el('input', { type: 'checkbox', checked: st.sel.has(t.id), onclick: e => { e.stopPropagation(); e.target.checked ? st.sel.add(t.id) : st.sel.delete(t.id); } });
       const tr = el('tr', { class: 'st-' + t.status + (st.sel.has(t.id) ? ' sel' : ''), title: t.error || t.url,
-        onclick: () => { st.sel.clear(); st.sel.add(t.id); render(); },
+        onclick: () => {
+          if (matchMedia('(pointer: coarse)').matches && st.sel.has(t.id)) openTask(t); // touch: tap selected row to open
+          else { st.sel.clear(); st.sel.add(t.id); render(); }
+        },
         ondblclick: () => openTask(t),
         oncontextmenu: e => { e.preventDefault(); if (!st.sel.has(t.id)) { st.sel.clear(); st.sel.add(t.id); render(); } menu(taskMenu(t), e.clientX, e.clientY); } },
         el('td', { class: 'chk' }, chk),
