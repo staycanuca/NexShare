@@ -31,9 +31,11 @@ import java.net.Inet4Address;
 import java.net.URLEncoder;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -49,8 +51,10 @@ public class WebApi implements HttpServer.Handler {
     private final Context ctx;
     private final HttpServer[] serverRef;
     private final RootApi rootApi;
-    private final Set<String> tokens = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
-    private final Map<String, int[]> failures = new ConcurrentHashMap<>(); // ip -> {count, lockUntilSec}
+    private final Map<String, Long> tokens = new ConcurrentHashMap<>(); // token -> expiry epoch ms
+    private static final long TOKEN_TTL_MS = 30L * 24 * 3600 * 1000;
+    private final Map<String, int[]> failures = new ConcurrentHashMap<>(); // clientIp -> {count, lockUntilSec}
+    private static final long MAX_UPLOAD_BYTES = 2L * 1024 * 1024 * 1024; // 2 GB per uploaded file
     private final Map<String, byte[]> assetCache = new ConcurrentHashMap<>();
     private final LruCache<String, byte[]> thumbs = new LruCache<String, byte[]>(16 * 1024 * 1024) {
         @Override
@@ -60,6 +64,12 @@ public class WebApi implements HttpServer.Handler {
     };
     private final SecureRandom rnd = new SecureRandom();
     private long[] lastCpu;
+
+    /** State-changing routes that must be POST (the web UI already uses POST for all of them). */
+    private static final Set<String> POST_ONLY = new HashSet<>(Arrays.asList(
+            "/api/logout", "/api/mkdir", "/api/rename", "/api/delete", "/api/move", "/api/copy",
+            "/api/wallpaper", "/api/tunnel/start", "/api/tunnel/stop",
+            "/api/dl/add", "/api/dl/torrent", "/api/dl/pause", "/api/dl/resume", "/api/dl/remove", "/api/dl/clear"));
 
     public WebApi(Context ctx, HttpServer[] serverRef) {
         this.ctx = ctx.getApplicationContext();
@@ -84,19 +94,27 @@ public class WebApi implements HttpServer.Handler {
         }
         if (p.equals("/api/session")) {
             JSONObject o = new JSONObject();
-            put(o, "auth", authorized(req));
+            boolean auth = authorized(req);
+            put(o, "auth", auth);
             put(o, "pinRequired", Settings.authRequired(ctx));
             put(o, "authMode", Settings.authMode(ctx));
-            put(o, "username", Settings.username(ctx));
-            put(o, "server", Build.MODEL);
             put(o, "flavor", Flavor.ROOT ? "root" : "normal");
-            put(o, "version", Flavor.VERSION);
             put(o, "root", Flavor.ROOT && RootShell.available());
+            // Device-identifying details only for authenticated sessions.
+            if (auth) {
+                put(o, "username", Settings.username(ctx));
+                put(o, "server", Build.MODEL);
+                put(o, "version", Flavor.VERSION);
+            }
             res.json(200, o.toString());
             return;
         }
         if (!authorized(req)) {
             res.error(401, "unauthorized");
+            return;
+        }
+        if (POST_ONLY.contains(p) && !"POST".equals(req.method)) {
+            res.error(405, "method not allowed");
             return;
         }
         switch (p) {
@@ -135,12 +153,34 @@ public class WebApi implements HttpServer.Handler {
     private boolean authorized(HttpServer.Request req) {
         if (!Settings.authRequired(ctx)) return true;
         String t = req.cookie("ns_token");
-        return t != null && tokens.contains(t);
+        if (t == null) return false;
+        Long exp = tokens.get(t);
+        if (exp == null) return false;
+        if (exp < System.currentTimeMillis()) { tokens.remove(t); return false; }
+        return true;
+    }
+
+    /** Real client IP: behind the local cloudflared proxy every request looks like 127.0.0.1, so use X-Forwarded-For there. */
+    private static String clientIp(HttpServer.Request req) {
+        if ("127.0.0.1".equals(req.remote) || "::1".equals(req.remote) || "0:0:0:0:0:0:0:1".equals(req.remote)) {
+            String xff = req.header("x-forwarded-for");
+            if (xff != null && !xff.isEmpty()) {
+                String first = xff.split(",")[0].trim();
+                if (!first.isEmpty() && first.length() <= 45) return first;
+            }
+        }
+        return req.remote;
     }
 
     private void login(HttpServer.Request req, HttpServer.Response res) throws IOException {
         int now = (int) (System.currentTimeMillis() / 1000);
-        int[] f = failures.get(req.remote);
+        String remote = clientIp(req);
+        // Bound the failures map: drop expired locks, and if it's still huge (flood), reset it.
+        if (failures.size() > 1024) {
+            failures.entrySet().removeIf(e -> e.getValue()[1] > 0 && e.getValue()[1] <= now);
+            if (failures.size() > 4096) failures.clear();
+        }
+        int[] f = failures.get(remote);
         if (f != null && f[1] > now) {
             res.error(429, "locked");
             return;
@@ -167,18 +207,21 @@ public class WebApi implements HttpServer.Handler {
                 f[0] = 0;
                 f[1] = now + 60;
             }
-            failures.put(req.remote, f);
-            res.error(401, Settings.MODE_PASSWORD.equals(mode) ? "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" : "wrong pin");
+            failures.put(remote, f);
+            res.error(401, Settings.MODE_PASSWORD.equals(mode) ? "Wrong username or password" : "Wrong PIN");
             return;
         }
-        failures.remove(req.remote);
+        failures.remove(remote);
         byte[] b = new byte[24];
         rnd.nextBytes(b);
         StringBuilder sb = new StringBuilder();
         for (byte x : b) sb.append(String.format(Locale.ROOT, "%02x", x));
         String token = sb.toString();
-        tokens.add(token);
-        res.header("Set-Cookie", "ns_token=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000");
+        tokens.put(token, System.currentTimeMillis() + TOKEN_TTL_MS);
+        StringBuilder ck = new StringBuilder("ns_token=").append(token)
+                .append("; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000");
+        if ("https".equalsIgnoreCase(req.header("x-forwarded-proto"))) ck.append("; Secure");
+        res.header("Set-Cookie", ck.toString());
         res.json(200, "{\"ok\":true}");
     }
 
@@ -202,6 +245,7 @@ public class WebApi implements HttpServer.Handler {
             }
         }
         res.header("Cache-Control", "no-cache");
+        res.header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'");
         res.bytes(200, mime(p), data);
     }
 
@@ -371,11 +415,17 @@ public class WebApi implements HttpServer.Handler {
         }
         res.header("Accept-Ranges", "bytes");
         res.header("Last-Modified", HttpServer.httpDate(f.lastModified()));
-        String disp = "1".equals(req.param("dl")) ? "attachment" : "inline";
+        String mime = mime(f.getName());
+        // Only media/pdf/plain-text may render inline; anything scriptable (html, svg, xml, js…) is forced to download.
+        boolean safeInline = (mime.startsWith("image/") && !mime.equals("image/svg+xml"))
+                || mime.startsWith("video/") || mime.startsWith("audio/")
+                || mime.equals("application/pdf") || mime.equals("text/plain");
+        String disp = ("1".equals(req.param("dl")) || !safeInline) ? "attachment" : "inline";
         res.header("Content-Disposition", disp + "; filename*=UTF-8''" + URLEncoder.encode(f.getName(), "UTF-8").replace("+", "%20"));
+        res.header("Content-Security-Policy", "default-src 'none'; img-src * data: blob:; media-src * data: blob:; style-src 'unsafe-inline'; frame-ancestors 'none'");
         if (partial) res.header("Content-Range", "bytes " + start + "-" + end + "/" + len);
         long count = end - start + 1;
-        OutputStream out = res.begin(partial ? 206 : 200, mime(f.getName()), Math.max(count, 0));
+        OutputStream out = res.begin(partial ? 206 : 200, mime, Math.max(count, 0));
         if ("HEAD".equals(req.method) || len == 0) return;
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             raf.seek(start);
@@ -476,6 +526,10 @@ public class WebApi implements HttpServer.Handler {
             res.error(400, "use POST");
             return;
         }
+        if (req.contentLength > MAX_UPLOAD_BYTES) {
+            res.error(413, "file too large");
+            return;
+        }
         File dir = resolve(req.param("path"));
         String name = cleanName(req.param("name"));
         String rel = req.param("rel"); // optional sub-folder path for folder uploads
@@ -497,11 +551,16 @@ public class WebApi implements HttpServer.Handler {
         File target = uniqueFile(dir, name);
         File tmp = new File(dir, "." + target.getName() + ".nexpart");
         boolean ok = false;
+        long written = 0;
         try (OutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[65536];
             int n;
-            while ((n = req.body.read(buf)) > 0) out.write(buf, 0, n);
-            ok = req.body.remaining() == 0;
+            while ((n = req.body.read(buf)) > 0) {
+                written += n;
+                if (written > MAX_UPLOAD_BYTES) break; // Content-Length may lie; cap while streaming too
+                out.write(buf, 0, n);
+            }
+            ok = written <= MAX_UPLOAD_BYTES && req.body.remaining() == 0;
         } finally {
             if (!ok) tmp.delete();
         }
@@ -647,7 +706,7 @@ public class WebApi implements HttpServer.Handler {
             while (off < data.length && (n = req.body.read(data, off, data.length - off)) > 0) off += n;
             bmp = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
         }
-        if (bmp == null) { res.error(400, "ไม่ใช่รูปภาพ"); return; }
+        if (bmp == null) { res.error(400, "Not an image"); return; }
         try {
             android.app.WallpaperManager wm = android.app.WallpaperManager.getInstance(ctx);
             String which = req.param("which");

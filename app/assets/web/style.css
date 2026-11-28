@@ -237,7 +237,7 @@ canvas.chart { width: 100%; height: 80px; display: block; }
 
 .fs-list { flex: 1; min-height: 0; overflow: auto; position: relative; }
 .fs-list.drop::after {
-  content: "วางไฟล์ที่นี่เพื่ออัปโหลด"; position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 12px;
+  content: "Drop files here to upload"; position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 12px;
   background: rgba(30,111,217,.07); display: grid; place-items: center; color: var(--accent); font-size: 16px; font-weight: 600; pointer-events: none;
 }
 table.files { width: 100%; border-collapse: collapse; table-layout: fixed; }

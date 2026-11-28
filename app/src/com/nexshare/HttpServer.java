@@ -98,6 +98,7 @@ public class HttpServer {
             StringBuilder sb = new StringBuilder();
             sb.append("HTTP/1.1 ").append(code).append(' ').append(statusText(code)).append("\r\n");
             sb.append("Server: NexShare\r\n");
+            sb.append("X-Content-Type-Options: nosniff\r\n");
             sb.append("Date: ").append(httpDate(System.currentTimeMillis())).append("\r\n");
             if (type != null) sb.append("Content-Type: ").append(type).append("\r\n");
             if (length >= 0) sb.append("Content-Length: ").append(length).append("\r\n");
@@ -319,7 +320,9 @@ public class HttpServer {
             case 401: return "Unauthorized";
             case 403: return "Forbidden";
             case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
             case 409: return "Conflict";
+            case 413: return "Payload Too Large";
             case 416: return "Range Not Satisfiable";
             case 429: return "Too Many Requests";
             default: return code >= 500 ? "Internal Server Error" : "OK";

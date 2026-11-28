@@ -25,31 +25,49 @@ if (-not (Test-Path "$Sdk\cmdline-tools\latest")) {
 
 $libs = Join-Path $PSScriptRoot 'libs'
 New-Item -ItemType Directory -Force $libs | Out-Null
+
+# Pinned versions + SHA-256 of every third-party artifact we bundle (supply-chain protection).
+# cloudflared: https://github.com/cloudflare/cloudflared/releases/tag/<version>
+$CfVer = '2026.11.2'
+# busybox-ndk commit: https://github.com/Magisk-Modules-Repo/busybox-ndk/tree/<commit>
+$BbCommit = 'ad6700620120e3c475df05b0f8bfa7a40e741ee0'
 $ltVer = '2.1.0-39'
+$Expected = @{
+    'libtorrent4j-2.1.0-39.jar'               = 'f3cc58c318c7bcb680c9e20fd69695dd149602f33ccd953f932790dc771a4e35'
+    'libtorrent4j-android-arm64-2.1.0-39.jar' = '59aa4c32c0dc62c95e24c2e3fdf805624625a1f8214e2442fae492e381ecbbdc'
+    'libtorrent4j-android-arm-2.1.0-39.jar'   = '914157778f514661aabe4d3e72451c1d3004401ce6659407ab7ce94a3f273fbc'
+    'cloudflared-linux-arm64'                 = '04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281'
+    'cloudflared-linux-arm'                   = 'd219494581180764c6d2454409691bb06879d01b43cdeae12476070a7e4e4762'
+    'busybox-arm64'                           = 'c629fce4b0dd3ba9775f851d0941e74582115f423258d3a79800f2bd11d30f5c'
+    'busybox-arm'                             = '66436dc1e97d22886ed2d35bd69a9cb82bb0fdba4e4267c5184cee1d39a2f5f4'
+}
+
+function Fetch-Verified([string]$url, [string]$out, [string]$name) {
+    if (-not (Test-Path $out)) {
+        Write-Host "== $name"
+        Invoke-WebRequest $url -OutFile $out
+    }
+    $h = (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($h -ne $Expected[$name]) {
+        Remove-Item $out -Force
+        throw "SHA-256 mismatch for $name (got $h, expected $($Expected[$name])) — refusing to bundle it"
+    }
+}
+
 $ltBase = "https://repo1.maven.org/maven2/org/libtorrent4j"
 foreach ($art in @('libtorrent4j', 'libtorrent4j-android-arm64', 'libtorrent4j-android-arm')) {
     $jar = Join-Path $libs "$art-$ltVer.jar"
-    if (-not (Test-Path $jar)) {
-        Write-Host "== libtorrent4j: $art"
-        Invoke-WebRequest "$ltBase/$art/$ltVer/$art-$ltVer.jar" -OutFile $jar
-    }
+    Fetch-Verified "$ltBase/$art/$ltVer/$art-$ltVer.jar" $jar "$art-$ltVer.jar"
 }
 
 foreach ($cf in @('arm64', 'arm')) {
     $bin = Join-Path $libs "cloudflared-linux-$cf"
-    if (-not (Test-Path $bin)) {
-        Write-Host "== cloudflared: $cf"
-        Invoke-WebRequest "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cf" -OutFile $bin
-    }
+    Fetch-Verified "https://github.com/cloudflare/cloudflared/releases/download/$CfVer/cloudflared-linux-$cf" $bin "cloudflared-linux-$cf"
 }
 
-$bbBase = 'https://github.com/Magisk-Modules-Repo/busybox-ndk/raw/master'
-foreach ($bb in @(@{n='busybox-arm64'; u="$bbBase/busybox-arm64"}, @{n='busybox-arm'; u="$bbBase/busybox-arm"})) {
-    $bin = Join-Path $libs $bb.n
-    if (-not (Test-Path $bin)) {
-        Write-Host "== busybox: $($bb.n)"
-        Invoke-WebRequest $bb.u -OutFile $bin
-    }
+foreach ($bb in @('busybox-arm64', 'busybox-arm')) {
+    $bin = Join-Path $libs $bb
+    Fetch-Verified "https://github.com/Magisk-Modules-Repo/busybox-ndk/raw/$BbCommit/$bb" $bin $bb
 }
 
 Write-Host '== platform 34 + build-tools 34 + 36 (accepting SDK licenses)'
